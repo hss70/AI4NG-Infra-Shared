@@ -1,0 +1,9 @@
+{
+    "Tags":  {
+                 "Environment":  "prod",
+                 "Project":  "AI4NG"
+             },
+    "Parameters":  {
+                       "Environment":  "prod"
+                   }
+}
