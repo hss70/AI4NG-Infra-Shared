@@ -30,6 +30,7 @@ Resources:
   PipelineRole:
     Type: AWS::IAM::Role
     Properties:
+      PermissionsBoundary: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/BathDelegatedBoundaryPolicy
       RoleName: !Sub UOB_Service_ai4ng-dev-${Service}-pipeline
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
@@ -57,6 +58,7 @@ Resources:
   BuildRole:
     Type: AWS::IAM::Role
     Properties:
+      PermissionsBoundary: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/BathDelegatedBoundaryPolicy
       RoleName: !Sub UOB_Service_ai4ng-dev-${Service}-Build
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
@@ -158,6 +160,7 @@ Resources:
   DeployRole:
     Type: AWS::IAM::Role
     Properties:
+      PermissionsBoundary: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/BathDelegatedBoundaryPolicy
       RoleName: !Sub UOB_Service_ai4ng-dev-${Service}-Deploy
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
