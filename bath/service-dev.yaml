@@ -1,0 +1,296 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Bath service delivery from uni-dev. Bootstrap builds first, then enables code releases.
+Parameters:
+  Service:
+    Type: String
+    AllowedValues: [Upload, Classifier, Experiments, GameScores, Status, MVEP]
+  ConnectionArn:
+    Type: String
+    AllowedPattern: '^arn:aws:(codeconnections|codestar-connections):eu-west-2:748752133403:connection/[a-zA-Z0-9-]+$'
+  AutoDeploy:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['false', 'true']
+Mappings:
+  Services:
+    Upload: {Repo: hss70/AI4NGUploadLambda, Function: upload, Second: upload}
+    Classifier: {Repo: hss70/AI4NGClassifierLambda, Function: classifier-api, Second: classifier-api}
+    Experiments: {Repo: hss70/AI4NGExperimentManagementEngine, Function: experiments-api, Second: questionnaires-api}
+    GameScores: {Repo: hss70/AI4NG-GameScore, Function: game-scores-api, Second: game-scores-api}
+    Status: {Repo: hss70/AI4NG-StatusQueryService, Function: status-query, Second: status-query}
+    MVEP: {Repo: hss70/AI4NG.MVEP, Function: mvep-training, Second: mvep-training}
+Conditions:
+  Release: !Equals [!Ref AutoDeploy, 'true']
+Resources:
+  Logs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/codebuild/BathDev-${Service}
+      RetentionInDays: 14
+  PipelineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub UOB_Service_ai4ng-dev-${Service}-pipeline
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: codepipeline.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StartDevProjects
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [codeconnections:UseConnection, codestar-connections:UseConnection]
+                Resource: !Ref ConnectionArn
+              - Effect: Allow
+                Action: [codebuild:StartBuild, codebuild:BatchGetBuilds, codebuild:StopBuild]
+                Resource: [!GetAtt Build.Arn, !GetAtt Deploy.Arn]
+              - Effect: Allow
+                Action: [s3:GetBucketLocation, s3:GetBucketVersioning, s3:GetBucketAcl]
+                Resource: !ImportValue AI4NG-dev-SamArtifactBucketArn
+              - Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion, s3:GetObjectTagging, s3:GetObjectVersionTagging, s3:PutObject, s3:PutObjectTagging, s3:AbortMultipartUpload]
+                Resource: !Sub arn:aws:s3:::ai4ng-dev-sam-artifacts-${AWS::AccountId}/BD-${Service}/*
+  BuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub UOB_Service_ai4ng-dev-${Service}-Build
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: codebuild.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnEquals:
+                aws:SourceArn: !Sub arn:aws:codebuild:${AWS::Region}:${AWS::AccountId}:project/BD-${Service}-Build
+      Policies:
+        - PolicyName: BuildDev
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt Logs.Arn
+              - Effect: Allow
+                Action: [s3:GetBucketLocation, s3:GetBucketVersioning, s3:GetBucketAcl]
+                Resource: !ImportValue AI4NG-dev-SamArtifactBucketArn
+              - Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion]
+                Resource:
+                  - !Sub arn:aws:s3:::ai4ng-dev-sam-artifacts-${AWS::AccountId}/BD-${Service}/*
+                  - !Sub arn:aws:s3:::ai4ng-dev-sam-artifacts-${AWS::AccountId}/bath-dev/${Service}/*
+
+              - Effect: Allow
+                Action: [s3:PutObject, s3:AbortMultipartUpload]
+                Resource: !Sub arn:aws:s3:::ai4ng-dev-sam-artifacts-${AWS::AccountId}/bath-dev/${Service}/*
+
+  Build:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub BD-${Service}-Build
+      ServiceRole: !GetAtt BuildRole.Arn
+      TimeoutInMinutes: 30
+      ConcurrentBuildLimit: 1
+      Artifacts: {Type: CODEPIPELINE}
+      LogsConfig:
+        CloudWatchLogs: {Status: ENABLED, GroupName: !Ref Logs}
+      Environment:
+        Type: LINUX_CONTAINER
+        Image: aws/codebuild/standard:7.0
+        ComputeType: BUILD_GENERAL1_MEDIUM
+        PrivilegedMode: false
+        EnvironmentVariables:
+          - Name: SERVICE
+            Value: !Ref Service
+          - Name: BUCKET
+            Value: !ImportValue AI4NG-dev-SamArtifactBucketName
+      Source:
+        Type: CODEPIPELINE
+        BuildSpec: |
+          version: 0.2
+          env:
+            shell: bash
+            exported-variables: [DEV_BUILD]
+          phases:
+            install:
+              runtime-versions:
+                dotnet: '10.0'
+                nodejs: 22
+            build:
+              commands:
+                - |
+                  set -euo pipefail
+                  [[ "$AWS_DEFAULT_REGION" == eu-west-2 && "$BUCKET" == ai4ng-dev-sam-artifacts-748752133403 ]]
+                  [[ "$REV" =~ ^[0-9a-f]{40}$ && "$REV" == "$CODEBUILD_RESOLVED_SOURCE_VERSION" ]]
+                  export DEV_BUILD="$REV-$CODEBUILD_BUILD_NUMBER"
+                  temp=$(mktemp -d)
+                  trap 'rm -rf "$temp"' EXIT
+                  publish() {
+                    local app="$1"
+                    dotnet publish "src/$app/$app.csproj" -c Release -r linux-x64 --self-contained false -p:PublishReadyToRun=false -p:GenerateRuntimeConfigurationFiles=true -o "$temp/$app"
+                    test -s "$temp/$app/$app.dll"
+                    (cd "$temp/$app" && zip -qr "../$app.zip" .)
+                  }
+                  case "$SERVICE" in
+                    Upload|Classifier)
+                      app="AI4NG${SERVICE}Lambda"
+                      dotnet test "test/$app.Tests/$app.Tests.csproj" -c Release -p:PublishReadyToRun=false
+                      publish "$app" ;;
+                    MVEP)
+                      (cd src/AI4NG.MVEP.Core/Legacy && sha256sum -c ../../../docs/legacy-sha256.txt)
+                      publish AI4NG.MVEP.Lambda ;;
+                    GameScores) publish AI4NGGameScoresLambda ;;
+                    Experiments) publish AI4NGExperimentsLambda; publish AI4NGQuestionnairesLambda ;;
+                    Status)
+                      (cd src/lambdas/statusCheck && node --check app.js && npm install --omit=dev --ignore-scripts --no-audit --no-fund && zip -qr "$temp/statusCheck.zip" .) ;;
+                    *) exit 1 ;;
+                  esac
+                  for zipfile in "$temp"/*.zip; do
+                    unzip -tq "$zipfile"
+                    aws s3 cp "$zipfile" "s3://$BUCKET/bath-dev/$SERVICE/$DEV_BUILD/$(basename "$zipfile")" --only-show-errors
+                  done
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub UOB_Service_ai4ng-dev-${Service}-Deploy
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: codebuild.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnEquals:
+                aws:SourceArn: !Sub arn:aws:codebuild:${AWS::Region}:${AWS::AccountId}:project/BD-${Service}-Deploy
+      Policies:
+        - PolicyName: DeployDev
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt Logs.Arn
+              - Effect: Allow
+                Action: [s3:GetBucketLocation, s3:GetBucketVersioning, s3:GetBucketAcl]
+                Resource: !ImportValue AI4NG-dev-SamArtifactBucketArn
+              - Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion]
+                Resource:
+                  - !Sub arn:aws:s3:::ai4ng-dev-sam-artifacts-${AWS::AccountId}/BD-${Service}/*
+                  - !Sub arn:aws:s3:::ai4ng-dev-sam-artifacts-${AWS::AccountId}/bath-dev/${Service}/*
+
+              - Effect: Allow
+                Action: [cloudformation:DescribeStacks, cloudformation:DescribeStackEvents, cloudformation:GetTemplate]
+                Resource: !Sub arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/AI4NG-${Service}-dev/*
+              - Effect: Allow
+                Action: cloudformation:UpdateStack
+                Resource: !Sub arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/AI4NG-${Service}-dev/*
+                Condition:
+                  'Null': {cloudformation:RoleArn: 'true'}
+              - Effect: Allow
+                Action: cloudformation:UpdateStack
+                Resource: !Sub arn:aws:cloudformation:${AWS::Region}:aws:transform/Serverless-2016-10-31
+              - Effect: Allow
+                Action: [lambda:GetFunction, lambda:GetFunctionConfiguration, lambda:ListTags, lambda:UpdateFunctionCode]
+                Resource:
+                  - !Sub
+                    - arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:ai4ng-dev-${Fn}
+                    - Fn: !FindInMap [Services, !Ref Service, Function]
+                  - !Sub
+                    - arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:ai4ng-dev-${Fn}
+                    - Fn: !FindInMap [Services, !Ref Service, Second]
+
+  Deploy:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub BD-${Service}-Deploy
+      ServiceRole: !GetAtt DeployRole.Arn
+      TimeoutInMinutes: 30
+      ConcurrentBuildLimit: 1
+      Artifacts: {Type: CODEPIPELINE}
+      LogsConfig:
+        CloudWatchLogs: {Status: ENABLED, GroupName: !Ref Logs}
+      Environment:
+        Type: LINUX_CONTAINER
+        Image: aws/codebuild/standard:7.0
+        ComputeType: BUILD_GENERAL1_MEDIUM
+        PrivilegedMode: false
+        EnvironmentVariables:
+          - Name: SERVICE
+            Value: !Ref Service
+          - Name: BUCKET
+            Value: !ImportValue AI4NG-dev-SamArtifactBucketName
+      Source:
+        Type: CODEPIPELINE
+        BuildSpec: |
+          version: 0.2
+          env:
+            shell: bash
+
+          phases:
+            build:
+              commands:
+                - |
+                  set -euo pipefail
+                  [[ "$AWS_DEFAULT_REGION" == eu-west-2 && "$BUCKET" == ai4ng-dev-sam-artifacts-748752133403 ]]
+                  [[ "$DEV_BUILD" =~ ^[0-9a-f]{40}-[0-9]+$ && "${DEV_BUILD%-*}" == "$CODEBUILD_RESOLVED_SOURCE_VERSION" ]]
+                  stack="AI4NG-$SERVICE-dev"
+                  info=$(aws cloudformation describe-stacks --stack-name "$stack" --query 'Stacks[0]' --output json)
+                  jq -e '(.RoleARN == null) and any(.Parameters[]; .ParameterKey=="Environment" and .ParameterValue=="dev") and any(.Parameters[]; .ParameterKey=="DevBuild") and any(.Tags[]; .Key=="BathDev" and .Value=="v1")' <<< "$info" >/dev/null
+                  if jq -e --arg rev "$DEV_BUILD" 'any(.Parameters[]; .ParameterKey=="DevBuild" and .ParameterValue==$rev)' <<< "$info" >/dev/null; then exit 0; fi
+                  params=$(jq -c --arg rev "$DEV_BUILD" '[.Parameters[] | if .ParameterKey=="DevBuild" then {ParameterKey, ParameterValue:$rev} else {ParameterKey, UsePreviousValue:true} end]' <<< "$info")
+                  aws cloudformation update-stack --stack-name "$stack" --use-previous-template --parameters "$params" --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND
+                  aws cloudformation wait stack-update-complete --stack-name "$stack"
+  Pipeline:
+    Type: AWS::CodePipeline::Pipeline
+    Properties:
+      Name: !Sub BD-${Service}
+      PipelineType: V2
+      ExecutionMode: QUEUED
+      RestartExecutionOnUpdate: false
+      RoleArn: !GetAtt PipelineRole.Arn
+      ArtifactStore: {Type: S3, Location: !ImportValue AI4NG-dev-SamArtifactBucketName}
+      Stages:
+        - Name: Source
+          Actions:
+            - Name: Source
+              ActionTypeId: {Category: Source, Owner: AWS, Provider: CodeStarSourceConnection, Version: '1'}
+              Namespace: Revision
+              Configuration:
+                ConnectionArn: !Ref ConnectionArn
+                FullRepositoryId: !FindInMap [Services, !Ref Service, Repo]
+                BranchName: uni-dev
+                DetectChanges: !Ref AutoDeploy
+                OutputArtifactFormat: CODE_ZIP
+              OutputArtifacts: [{Name: SourceZip}]
+        - Name: Build
+          Actions:
+            - Name: Package
+              ActionTypeId: {Category: Build, Owner: AWS, Provider: CodeBuild, Version: '1'}
+              Namespace: PackageVars
+              Configuration:
+                ProjectName: !Ref Build
+                EnvironmentVariables: '[{"name":"REV","value":"#{Revision.CommitId}","type":"PLAINTEXT"}]'
+              InputArtifacts: [{Name: SourceZip}]
+        - !If
+          - Release
+          - Name: Deploy
+            Actions:
+              - Name: UpdateDev
+                ActionTypeId: {Category: Build, Owner: AWS, Provider: CodeBuild, Version: '1'}
+                Configuration:
+                  ProjectName: !Ref Deploy
+                  EnvironmentVariables: '[{"name":"DEV_BUILD","value":"#{PackageVars.DEV_BUILD}","type":"PLAINTEXT"}]'
+                InputArtifacts: [{Name: SourceZip}]
+          - !Ref AWS::NoValue
+Outputs:
+  PipelineName:
+    Value: !Ref Pipeline
