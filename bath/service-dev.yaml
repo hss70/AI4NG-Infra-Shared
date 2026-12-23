@@ -266,8 +266,15 @@ Resources:
                   if ! jq -e --arg rev "$DEV_BUILD" 'any(.Parameters[]; .ParameterKey=="DevBuild" and .ParameterValue==$rev)' <<< "$info" >/dev/null; then
                     params=$(jq -c --arg rev "$DEV_BUILD" '[.Parameters[] | if .ParameterKey=="DevBuild" then {ParameterKey, ParameterValue:$rev} else {ParameterKey, UsePreviousValue:true} end]' <<< "$info")
                     tags=$(jq -c '.Tags' <<< "$info")
-                    aws cloudformation update-stack --tags "$tags" --stack-name "$stack" --use-previous-template --parameters "$params" --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND
-                    aws cloudformation wait stack-update-complete --stack-name "$stack"
+                    token="dev-$SERVICE-$DEV_BUILD-${CODEBUILD_BUILD_ID##*:}"
+                    echo "Updating $stack with request token $token"
+                    aws cloudformation update-stack --client-request-token "$token" --tags "$tags" --stack-name "$stack" --use-previous-template --parameters "$params" --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND
+                    if ! aws cloudformation wait stack-update-complete --stack-name "$stack"; then
+                      echo "CloudFormation update failed or timed out for $stack. Events for $token:"
+                      aws cloudformation describe-stack-events --stack-name "$stack" --output json |
+                        jq -r --arg token "$token" '[.StackEvents[] | select(.ClientRequestToken==$token and ((.ResourceStatus | endswith("_FAILED")) or .ResourceStatus=="UPDATE_ROLLBACK_IN_PROGRESS"))] | reverse[] | [.Timestamp,.LogicalResourceId,.ResourceStatus,.ResourceStatusReason] | @tsv' || echo "Could not retrieve stack events"
+                      exit 1
+                    fi
                   fi
                   verify() {
                     local fn="ai4ng-dev-$1"
