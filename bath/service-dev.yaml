@@ -7,6 +7,10 @@ Parameters:
   ConnectionArn:
     Type: String
     AllowedPattern: '^arn:aws:(codeconnections|codestar-connections):eu-west-2:748752133403:connection/[a-zA-Z0-9-]+$'
+  LegacyName:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
   AutoDeploy:
     Type: String
     Default: 'false'
@@ -20,6 +24,7 @@ Mappings:
     Status: {Repo: hss70/AI4NG-StatusQueryService, Function: status-query, Second: status-query}
     MVEP: {Repo: hss70/AI4NG.MVEP, Function: mvep-training, Second: mvep-training}
 Conditions:
+  Legacy: !Equals [!Ref LegacyName, 'true']
   Release: !Equals [!Ref AutoDeploy, 'true']
 Resources:
   Logs:
@@ -54,7 +59,7 @@ Resources:
                 Resource: !ImportValue AI4NG-dev-SamArtifactBucketArn
               - Effect: Allow
                 Action: [s3:GetObject, s3:GetObjectVersion, s3:GetObjectTagging, s3:GetObjectVersionTagging, s3:PutObject, s3:PutObjectTagging, s3:AbortMultipartUpload]
-                Resource: !Sub arn:aws:s3:::ai4ng-dev-sam-artifacts-${AWS::AccountId}/BD-${Service}/*
+                Resource: !If [Legacy, !Sub 'arn:aws:s3:::ai4ng-dev-sam-artifacts-${AWS::AccountId}/BD-${Service}/*', !Sub 'arn:aws:s3:::ai4ng-dev-sam-artifacts-${AWS::AccountId}/AI4NG-${Service}-*/*']
   BuildRole:
     Type: AWS::IAM::Role
     Properties:
@@ -85,7 +90,7 @@ Resources:
               - Effect: Allow
                 Action: [s3:GetObject, s3:GetObjectVersion]
                 Resource:
-                  - !Sub arn:aws:s3:::ai4ng-dev-sam-artifacts-${AWS::AccountId}/BD-${Service}/*
+                  - !If [Legacy, !Sub 'arn:aws:s3:::ai4ng-dev-sam-artifacts-${AWS::AccountId}/BD-${Service}/*', !Sub 'arn:aws:s3:::ai4ng-dev-sam-artifacts-${AWS::AccountId}/AI4NG-${Service}-*/*']
                   - !Sub arn:aws:s3:::ai4ng-dev-sam-artifacts-${AWS::AccountId}/bath-dev/${Service}/*
 
               - Effect: Allow
@@ -118,7 +123,7 @@ Resources:
           version: 0.2
           env:
             shell: bash
-            exported-variables: [DEV_BUILD]
+            exported-variables: [DEV_BUILD, CODE_HASH, SECOND_HASH]
           phases:
             install:
               runtime-versions:
@@ -153,6 +158,12 @@ Resources:
                       (cd src/lambdas/statusCheck && node --check app.js && npm install --omit=dev --ignore-scripts --no-audit --no-fund && zip -qr "$temp/statusCheck.zip" .) ;;
                     *) exit 1 ;;
                   esac
+                  files=("$temp"/*.zip)
+                  export CODE_HASH=$(openssl dgst -sha256 -binary "${files[0]}" | openssl base64 -A)
+                  export SECOND_HASH="$CODE_HASH"
+                  if [[ "$SERVICE" == Experiments ]]; then
+                    export SECOND_HASH=$(openssl dgst -sha256 -binary "$temp/AI4NGQuestionnairesLambda.zip" | openssl base64 -A)
+                  fi
                   for zipfile in "$temp"/*.zip; do
                     unzip -tq "$zipfile"
                     aws s3 cp "$zipfile" "s3://$BUCKET/bath-dev/$SERVICE/$DEV_BUILD/$(basename "$zipfile")" --only-show-errors
@@ -187,7 +198,7 @@ Resources:
               - Effect: Allow
                 Action: [s3:GetObject, s3:GetObjectVersion]
                 Resource:
-                  - !Sub arn:aws:s3:::ai4ng-dev-sam-artifacts-${AWS::AccountId}/BD-${Service}/*
+                  - !If [Legacy, !Sub 'arn:aws:s3:::ai4ng-dev-sam-artifacts-${AWS::AccountId}/BD-${Service}/*', !Sub 'arn:aws:s3:::ai4ng-dev-sam-artifacts-${AWS::AccountId}/AI4NG-${Service}-*/*']
                   - !Sub arn:aws:s3:::ai4ng-dev-sam-artifacts-${AWS::AccountId}/bath-dev/${Service}/*
 
               - Effect: Allow
@@ -202,7 +213,7 @@ Resources:
                 Action: cloudformation:UpdateStack
                 Resource: !Sub arn:aws:cloudformation:${AWS::Region}:aws:transform/Serverless-2016-10-31
               - Effect: Allow
-                Action: [lambda:GetFunction, lambda:GetFunctionConfiguration, lambda:ListTags, lambda:UpdateFunctionCode]
+                Action: [lambda:GetFunction, lambda:GetFunctionConfiguration, lambda:ListTags, lambda:UpdateFunctionCode, lambda:UpdateFunctionConfiguration]
                 Resource:
                   - !Sub
                     - arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:ai4ng-dev-${Fn}
@@ -229,6 +240,10 @@ Resources:
         EnvironmentVariables:
           - Name: SERVICE
             Value: !Ref Service
+          - Name: FIRST_FN
+            Value: !FindInMap [Services, !Ref Service, Function]
+          - Name: SECOND_FN
+            Value: !FindInMap [Services, !Ref Service, Second]
           - Name: BUCKET
             Value: !ImportValue AI4NG-dev-SamArtifactBucketName
       Source:
@@ -248,14 +263,24 @@ Resources:
                   stack="AI4NG-$SERVICE-dev"
                   info=$(aws cloudformation describe-stacks --stack-name "$stack" --query 'Stacks[0]' --output json)
                   jq -e '(.RoleARN == null) and any(.Parameters[]; .ParameterKey=="Environment" and .ParameterValue=="dev") and any(.Parameters[]; .ParameterKey=="DevBuild") and any(.Tags[]; .Key=="BathDev" and .Value=="v1")' <<< "$info" >/dev/null
-                  if jq -e --arg rev "$DEV_BUILD" 'any(.Parameters[]; .ParameterKey=="DevBuild" and .ParameterValue==$rev)' <<< "$info" >/dev/null; then exit 0; fi
-                  params=$(jq -c --arg rev "$DEV_BUILD" '[.Parameters[] | if .ParameterKey=="DevBuild" then {ParameterKey, ParameterValue:$rev} else {ParameterKey, UsePreviousValue:true} end]' <<< "$info")
-                  aws cloudformation update-stack --stack-name "$stack" --use-previous-template --parameters "$params" --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND
-                  aws cloudformation wait stack-update-complete --stack-name "$stack"
+                  if ! jq -e --arg rev "$DEV_BUILD" 'any(.Parameters[]; .ParameterKey=="DevBuild" and .ParameterValue==$rev)' <<< "$info" >/dev/null; then
+                    params=$(jq -c --arg rev "$DEV_BUILD" '[.Parameters[] | if .ParameterKey=="DevBuild" then {ParameterKey, ParameterValue:$rev} else {ParameterKey, UsePreviousValue:true} end]' <<< "$info")
+                    tags=$(jq -c '.Tags' <<< "$info")
+                    aws cloudformation update-stack --tags "$tags" --stack-name "$stack" --use-previous-template --parameters "$params" --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND
+                    aws cloudformation wait stack-update-complete --stack-name "$stack"
+                  fi
+                  verify() {
+                    local fn="ai4ng-dev-$1"
+                    aws lambda get-function-configuration --function-name "$fn" --output json |
+                      jq -e --arg hash "$2" '.State=="Active" and .LastUpdateStatus=="Successful" and .CodeSha256==$hash' >/dev/null
+                    echo "Verified $fn for $DEV_BUILD"
+                  }
+                  verify "$FIRST_FN" "$CODE_HASH"
+                  if [[ "$SECOND_FN" != "$FIRST_FN" ]]; then verify "$SECOND_FN" "$SECOND_HASH"; fi
   Pipeline:
     Type: AWS::CodePipeline::Pipeline
     Properties:
-      Name: !Sub BD-${Service}
+      Name: !If [Legacy, !Sub 'BD-${Service}', !Sub 'AI4NG-${Service}-dev']
       PipelineType: V2
       ExecutionMode: QUEUED
       RestartExecutionOnUpdate: false
@@ -291,7 +316,7 @@ Resources:
                 ActionTypeId: {Category: Build, Owner: AWS, Provider: CodeBuild, Version: '1'}
                 Configuration:
                   ProjectName: !Ref Deploy
-                  EnvironmentVariables: '[{"name":"DEV_BUILD","value":"#{PackageVars.DEV_BUILD}","type":"PLAINTEXT"}]'
+                  EnvironmentVariables: '[{"name":"DEV_BUILD","value":"#{PackageVars.DEV_BUILD}","type":"PLAINTEXT"},{"name":"CODE_HASH","value":"#{PackageVars.CODE_HASH}","type":"PLAINTEXT"},{"name":"SECOND_HASH","value":"#{PackageVars.SECOND_HASH}","type":"PLAINTEXT"}]'
                 InputArtifacts: [{Name: SourceZip}]
           - !Ref AWS::NoValue
 Outputs:

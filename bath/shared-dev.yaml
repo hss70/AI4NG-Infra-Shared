@@ -1,0 +1,225 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: One automatic Bath dev pipeline per existing shared component.
+Parameters:
+  Component:
+    Type: String
+    AllowedValues: [Artifacts, ECR, Identity, SharedAPI]
+  ConnectionArn:
+    Type: String
+    AllowedPattern: '^arn:aws:(codeconnections|codestar-connections):eu-west-2:748752133403:connection/[a-zA-Z0-9-]+$'
+Mappings:
+  Sources:
+    Artifacts: {Folder: artifact-store}
+    ECR: {Folder: ecr}
+    Identity: {Folder: identity}
+    SharedAPI: {Folder: shared-api}
+Conditions:
+  Store: !Equals [!Ref Component, Artifacts]
+  Repo: !Equals [!Ref Component, ECR]
+  Pools: !Equals [!Ref Component, Identity]
+  Api: !Equals [!Ref Component, SharedAPI]
+Resources:
+  Logs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/codebuild/AI4NG-${Component}-dev
+      RetentionInDays: 14
+  PipelineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub UOB_Service_ai4ng-dev-${Component}-pipeline
+      PermissionsBoundary: !Sub arn:aws:iam::${AWS::AccountId}:policy/BathDelegatedBoundaryPolicy
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: codepipeline.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: SourceAndDeploy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [codeconnections:UseConnection, codestar-connections:UseConnection]
+                Resource: !Ref ConnectionArn
+              - Effect: Allow
+                Action: [codebuild:StartBuild, codebuild:BatchGetBuilds, codebuild:StopBuild]
+                Resource: !GetAtt Project.Arn
+              - Effect: Allow
+                Action: [s3:GetBucketLocation, s3:GetBucketVersioning, s3:GetBucketAcl]
+                Resource: !ImportValue AI4NG-dev-SamArtifactBucketArn
+              - Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion, s3:GetObjectTagging, s3:GetObjectVersionTagging, s3:PutObject, s3:PutObjectTagging, s3:AbortMultipartUpload]
+                Resource: !Sub arn:aws:s3:::ai4ng-dev-sam-artifacts-${AWS::AccountId}/AI4NG-${Component}-dev/*
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub UOB_Service_ai4ng-dev-${Component}-deploy
+      PermissionsBoundary: !Sub arn:aws:iam::${AWS::AccountId}:policy/BathDelegatedBoundaryPolicy
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: codebuild.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {aws:SourceAccount: !Ref 'AWS::AccountId'}
+              ArnEquals:
+                aws:SourceArn: !Sub arn:aws:codebuild:${AWS::Region}:${AWS::AccountId}:project/AI4NG-${Component}-dev
+      Policies:
+        - PolicyName: DeploySharedDev
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt Logs.Arn
+              - Effect: Allow
+                Action: [s3:GetBucketLocation, s3:GetBucketVersioning, s3:GetBucketAcl]
+                Resource: !ImportValue AI4NG-dev-SamArtifactBucketArn
+              - Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion]
+                Resource: !Sub arn:aws:s3:::ai4ng-dev-sam-artifacts-${AWS::AccountId}/AI4NG-${Component}-dev/*
+              - Effect: Allow
+                Action: [cloudformation:DescribeStacks, cloudformation:DescribeStackEvents, cloudformation:DescribeChangeSet, cloudformation:GetTemplate, cloudformation:GetTemplateSummary, cloudformation:ExecuteChangeSet, cloudformation:DeleteChangeSet]
+                Resource: !Sub
+                  - arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/AI4NG-${Folder}-dev/*
+                  - Folder: !FindInMap [Sources, !Ref Component, Folder]
+              - Effect: Allow
+                Action: cloudformation:CreateChangeSet
+                Resource: !Sub
+                  - arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/AI4NG-${Folder}-dev/*
+                  - Folder: !FindInMap [Sources, !Ref Component, Folder]
+                Condition:
+                  'Null': {cloudformation:RoleArn: 'true'}
+              - !If
+                - Store
+                - Effect: Allow
+                  Action: [s3:GetBucketPolicy, s3:GetBucketPublicAccessBlock, s3:GetBucketTagging, s3:PutBucketTagging, s3:PutBucketVersioning, s3:GetEncryptionConfiguration, s3:PutEncryptionConfiguration, s3:GetLifecycleConfiguration, s3:PutLifecycleConfiguration]
+                  Resource: !ImportValue AI4NG-dev-SamArtifactBucketArn
+                - !Ref AWS::NoValue
+              - !If
+                - Repo
+                - Effect: Allow
+                  Action: [ecr:DescribeRepositories, ecr:GetLifecyclePolicy, ecr:PutLifecyclePolicy, ecr:PutImageScanningConfiguration, ecr:PutImageTagMutability, ecr:ListTagsForResource, ecr:TagResource, ecr:UntagResource]
+                  Resource: !ImportValue AI4NG-dev-ClassifierECRRepositoryArn
+                - !Ref AWS::NoValue
+              - !If
+                - Pools
+                - Effect: Allow
+                  Action: [cognito-idp:DescribeUserPool, cognito-idp:UpdateUserPool, cognito-idp:DescribeUserPoolClient, cognito-idp:UpdateUserPoolClient, cognito-idp:ListTagsForResource, cognito-idp:TagResource, cognito-idp:UntagResource, cognito-idp:GetGroup, cognito-idp:UpdateGroup, cognito-idp:CreateGroup]
+                  Resource:
+                    - !Sub
+                      - arn:aws:cognito-idp:${AWS::Region}:${AWS::AccountId}:userpool/${Pool}
+                      - Pool: !ImportValue AI4NG-dev-ParticipantUserPoolId
+                    - !Sub
+                      - arn:aws:cognito-idp:${AWS::Region}:${AWS::AccountId}:userpool/${Pool}
+                      - Pool: !ImportValue AI4NG-dev-ResearcherUserPoolId
+                - !Ref AWS::NoValue
+              - !If
+                - Api
+                - Effect: Allow
+                  Action: cloudformation:CreateChangeSet
+                  Resource: !Sub arn:aws:cloudformation:${AWS::Region}:aws:transform/Serverless-2016-10-31
+                - !Ref AWS::NoValue
+              - !If
+                - Api
+                - Effect: Allow
+                  Action: [apigateway:GET, apigateway:PATCH, apigateway:PUT, apigateway:POST]
+                  Resource:
+                    - !Sub
+                      - arn:aws:apigateway:${AWS::Region}::/apis/${Id}
+                      - Id: !ImportValue AI4NG-dev-SharedHttpApiId
+                    - !Sub
+                      - arn:aws:apigateway:${AWS::Region}::/apis/${Id}/*
+                      - Id: !ImportValue AI4NG-dev-SharedHttpApiId
+                - !Ref AWS::NoValue
+              - !If
+                - Api
+                - Effect: Allow
+                  Action: [logs:ListTagsForResource, logs:TagResource, logs:UntagResource, logs:PutRetentionPolicy]
+                  Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/apigateway/ai4ng-dev-shared-http-api
+                - !Ref AWS::NoValue
+  Project:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub AI4NG-${Component}-dev
+      ServiceRole: !GetAtt DeployRole.Arn
+      TimeoutInMinutes: 40
+      ConcurrentBuildLimit: 1
+      Artifacts: {Type: CODEPIPELINE}
+      LogsConfig:
+        CloudWatchLogs: {Status: ENABLED, GroupName: !Ref Logs}
+      Environment:
+        Type: LINUX_CONTAINER
+        Image: aws/codebuild/standard:7.0
+        ComputeType: BUILD_GENERAL1_SMALL
+        PrivilegedMode: false
+        EnvironmentVariables:
+          - Name: FOLDER
+            Value: !FindInMap [Sources, !Ref Component, Folder]
+      Source:
+        Type: CODEPIPELINE
+        BuildSpec: |
+          version: 0.2
+          env:
+            shell: bash
+          phases:
+            build:
+              commands:
+                - |
+                  set -euo pipefail
+                  [[ "$AWS_DEFAULT_REGION" == eu-west-2 && "$(aws sts get-caller-identity --query Account --output text)" == 748752133403 ]]
+                  [[ "$REV" =~ ^[0-9a-f]{40}$ && "$REV" == "$CODEBUILD_RESOLVED_SOURCE_VERSION" ]]
+                  [[ "$FOLDER" =~ ^(identity|shared-api|artifact-store|ecr)$ ]]
+                  stack="AI4NG-$FOLDER-dev"
+                  jq -e '.Parameters == {"Environment":"dev"}' "$FOLDER/parameters/dev.json" >/dev/null
+                  live=$(aws cloudformation describe-stacks --stack-name "$stack" --query 'Stacks[0]' --output json)
+                  jq -e '(.RoleARN==null) and any(.Tags[]; .Key=="BathDev" and .Value=="v1") and any(.Parameters[]; .ParameterKey=="Environment" and .ParameterValue=="dev")' <<< "$live" >/dev/null
+                  mapfile -t tags < <(jq -r '.Tags[] | "\(.Key)=\(.Value)"' <<< "$live")
+                  [[ ${#tags[@]} -eq $(jq '.Tags | length' <<< "$live") ]]
+                  aws cloudformation deploy --stack-name "$stack" --template-file "$FOLDER/template.yaml" --parameter-overrides Environment=dev --tags "${tags[@]}" --no-fail-on-empty-changeset
+  Pipeline:
+    Type: AWS::CodePipeline::Pipeline
+    Properties:
+      Name: !Sub AI4NG-${Component}-dev
+      PipelineType: V2
+      ExecutionMode: QUEUED
+      RestartExecutionOnUpdate: false
+      RoleArn: !GetAtt PipelineRole.Arn
+      ArtifactStore: {Type: S3, Location: !ImportValue AI4NG-dev-SamArtifactBucketName}
+      Triggers:
+        - ProviderType: CodeStarSourceConnection
+          GitConfiguration:
+            SourceActionName: Source
+            Push:
+              - Branches: {Includes: [uni-dev]}
+                FilePaths:
+                  Includes:
+                    - !Sub
+                      - '${Folder}/template.yaml'
+                      - Folder: !FindInMap [Sources, !Ref Component, Folder]
+                    - !Sub
+                      - '${Folder}/parameters/dev.json'
+                      - Folder: !FindInMap [Sources, !Ref Component, Folder]
+      Stages:
+        - Name: Source
+          Actions:
+            - Name: Source
+              ActionTypeId: {Category: Source, Owner: AWS, Provider: CodeStarSourceConnection, Version: '1'}
+              Configuration:
+                ConnectionArn: !Ref ConnectionArn
+                FullRepositoryId: hss70/AI4NG-Infra-Shared
+                BranchName: uni-dev
+                DetectChanges: 'false'
+              Namespace: Revision
+              OutputArtifacts: [{Name: SourceZip}]
+        - Name: Deploy
+          Actions:
+            - Name: UpdateDev
+              ActionTypeId: {Category: Build, Owner: AWS, Provider: CodeBuild, Version: '1'}
+              Configuration:
+                ProjectName: !Ref Project
+                EnvironmentVariables: '[{"name":"REV","value":"#{Revision.CommitId}","type":"PLAINTEXT"}]'
+              InputArtifacts: [{Name: SourceZip}]
