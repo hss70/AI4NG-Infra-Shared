@@ -18,6 +18,7 @@ Conditions:
   Repo: !Equals [!Ref Component, ECR]
   Pools: !Equals [!Ref Component, Identity]
   Api: !Equals [!Ref Component, SharedAPI]
+  UsesSAM: !Or [!Condition Pools, !Condition Api]
 Resources:
   Logs:
     Type: AWS::Logs::LogGroup
@@ -118,7 +119,7 @@ Resources:
                       - Pool: !ImportValue AI4NG-dev-ResearcherUserPoolId
                 - !Ref AWS::NoValue
               - !If
-                - Api
+                - UsesSAM
                 - Effect: Allow
                   Action: cloudformation:CreateChangeSet
                   Resource: !Sub arn:aws:cloudformation:${AWS::Region}:aws:transform/Serverless-2016-10-31
