@@ -17,13 +17,15 @@ Parameters:
     AllowedValues: ['false', 'true']
 Mappings:
   Services:
-    Upload: {Repo: hss70/AI4NGUploadLambda, Function: upload, Second: upload}
-    Classifier: {Repo: hss70/AI4NGClassifierLambda, Function: classifier-api, Second: classifier-api}
-    Experiments: {Repo: hss70/AI4NGExperimentManagementEngine, Function: experiments-api, Second: questionnaires-api}
-    GameScores: {Repo: hss70/AI4NG-GameScore, Function: game-scores-api, Second: game-scores-api}
-    Status: {Repo: hss70/AI4NG-StatusQueryService, Function: status-query, Second: status-query}
-    MVEP: {Repo: hss70/AI4NG.MVEP, Function: mvep-training, Second: mvep-training}
+    Upload: {Repo: hss70/AI4NGUploadLambda, Function: upload, Second: upload, Runtime: upload-lambda}
+    Classifier: {Repo: hss70/AI4NGClassifierLambda, Function: classifier-api, Second: classifier-api, Runtime: classifier-api}
+    Experiments: {Repo: hss70/AI4NGExperimentManagementEngine, Function: experiments-api, Second: questionnaires-api, Runtime: experiments-api}
+    GameScores: {Repo: hss70/AI4NG-GameScore, Function: game-scores-api, Second: game-scores-api, Runtime: game-scores-lambda}
+    Status: {Repo: hss70/AI4NG-StatusQueryService, Function: status-query, Second: status-query, Runtime: status-query}
+    MVEP: {Repo: hss70/AI4NG.MVEP, Function: mvep-training, Second: mvep-training, Runtime: mvep-training}
 Conditions:
+  StackRole: !Not [!Equals [!Ref Service, MVEP]]
+  TwoRoles: !Equals [!Ref Service, Experiments]
   Legacy: !Equals [!Ref LegacyName, 'true']
   Release: !Equals [!Ref AutoDeploy, 'true']
 Resources:
@@ -212,6 +214,19 @@ Resources:
               - Effect: Allow
                 Action: cloudformation:UpdateStack
                 Resource: !Sub arn:aws:cloudformation:${AWS::Region}:aws:transform/Serverless-2016-10-31
+              - !If
+                - StackRole
+                - Effect: Allow
+                  Action: iam:GetRole
+                  Resource:
+                    - !Sub
+                      - arn:aws:iam::${AWS::AccountId}:role/UOB_Service_ai4ng-dev-${Runtime}-role
+                      - Runtime: !FindInMap [Services, !Ref Service, Runtime]
+                    - !If
+                      - TwoRoles
+                      - !Sub arn:aws:iam::${AWS::AccountId}:role/UOB_Service_ai4ng-dev-questionnaires-api-role
+                      - !Ref AWS::NoValue
+                - !Ref AWS::NoValue
               - Effect: Allow
                 Action: [lambda:GetFunction, lambda:GetFunctionConfiguration, lambda:ListTags, lambda:UpdateFunctionCode, lambda:UpdateFunctionConfiguration]
                 Resource:
