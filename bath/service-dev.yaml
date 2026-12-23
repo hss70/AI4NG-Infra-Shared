@@ -25,7 +25,8 @@ Mappings:
     MVEP: {Repo: hss70/AI4NG.MVEP, Function: mvep-training, Second: mvep-training, Runtime: mvep-training}
 Conditions:
   StackRole: !Not [!Equals [!Ref Service, MVEP]]
-  TwoRoles: !Equals [!Ref Service, Experiments]
+  IsGameScores: !Equals [!Ref Service, GameScores]
+  IsExperiments: !Equals [!Ref Service, Experiments]
   Legacy: !Equals [!Ref LegacyName, 'true']
   Release: !Equals [!Ref AutoDeploy, 'true']
 Resources:
@@ -215,6 +216,22 @@ Resources:
                 Action: cloudformation:UpdateStack
                 Resource: !Sub arn:aws:cloudformation:${AWS::Region}:aws:transform/Serverless-2016-10-31
               - !If
+                - IsExperiments
+                - Effect: Allow
+                  Action: dynamodb:DescribeTable
+                  Resource:
+                    - !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/ai4ng-dev-experiments
+                    - !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/ai4ng-dev-responses
+                    - !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/ai4ng-dev-questionnaires
+                - !Ref AWS::NoValue
+              - !If
+                - IsGameScores
+                - Effect: Allow
+                  Action: dynamodb:DescribeTable
+                  Resource:
+                    - !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/ai4ng-dev-game-scores
+                - !Ref AWS::NoValue
+              - !If
                 - StackRole
                 - Effect: Allow
                   Action: iam:GetRole
@@ -223,7 +240,7 @@ Resources:
                       - arn:aws:iam::${AWS::AccountId}:role/UOB_Service_ai4ng-dev-${Runtime}-role
                       - Runtime: !FindInMap [Services, !Ref Service, Runtime]
                     - !If
-                      - TwoRoles
+                      - IsExperiments
                       - !Sub arn:aws:iam::${AWS::AccountId}:role/UOB_Service_ai4ng-dev-questionnaires-api-role
                       - !Ref AWS::NoValue
                 - !Ref AWS::NoValue
